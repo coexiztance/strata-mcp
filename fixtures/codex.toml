@@ -1,0 +1,4 @@
+[mcp_servers.demo]
+command = "node"
+args = ["demo-server.js"]
+env = { SERVICE_KEY = "synthetic-example-only" }

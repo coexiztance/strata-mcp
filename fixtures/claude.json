@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "demo": {
+      "command": "node",
+      "args": ["demo-server.js"],
+      "env": { "SERVICE_KEY": "${STRATA_DEMO_KEY}" }
+    }
+  }
+}

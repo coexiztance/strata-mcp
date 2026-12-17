@@ -1,0 +1,16 @@
+[package]
+name = "mcp-strata"
+version = "0.1.0"
+edition = "2024"
+description = "Compare local MCP launch conditions across clients and shells"
+license = "MIT"
+publish = false
+
+[dependencies]
+clap = { version = "4.6.10", default-features = false, features = ["derive", "std", "help", "usage"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+
+[lints.rust]
+unsafe_code = "forbid"
