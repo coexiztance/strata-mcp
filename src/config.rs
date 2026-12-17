@@ -6,7 +6,7 @@ use std::{
 };
 
 use clap::ValueEnum;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
@@ -146,26 +146,90 @@ struct CodexFile {
 
 #[derive(Deserialize)]
 struct ClaudeFile {
-    #[serde(rename = "mcpServers")]
-    servers: BTreeMap<String, Value>,
+    #[serde(default, rename = "mcpServers", deserialize_with = "present_servers")]
+    servers: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    projects: Value,
+}
+
+fn present_servers<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<BTreeMap<String, Value>>, D::Error> {
+    // Absent is allowed for detection; an explicit null or other non-object is invalid.
+    BTreeMap::deserialize(d).map(Some)
+}
+
+// Check only the required endpoint of known transports. Other named
+// transports may have a different shape that Strata does not understand.
+fn plausible_local_entry(entry: &Value) -> bool {
+    let Some(fields) = entry.as_object() else {
+        return false;
+    };
+    let present = |key: &str| {
+        fields
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty() && !v.contains('\0'))
+    };
+    match fields.get("type") {
+        None => present("command") && !fields.contains_key("url"),
+        Some(Value::String(kind)) => match kind.as_str() {
+            "stdio" => present("command") && !fields.contains_key("url"),
+            "http" | "streamable-http" | "sse" => present("url") && !fields.contains_key("command"),
+            _ => !kind.trim().is_empty(),
+        },
+        _ => false,
+    }
+}
+
+impl ClaudeFile {
+    fn select(mut self, name: &str) -> Result<Value> {
+        if let Some(entry) = self
+            .servers
+            .as_mut()
+            .and_then(|servers| servers.remove(name))
+        {
+            return Ok(entry);
+        }
+        // Inspect only the shape of matching entries. Never select a project.
+        let mut invalid_local = false;
+        for entry in self
+            .projects
+            .as_object()
+            .into_iter()
+            .flat_map(|projects| projects.values())
+            .filter_map(|project| project.get("mcpServers")?.as_object()?.get(name))
+        {
+            if !plausible_local_entry(entry) {
+                invalid_local = true;
+                continue;
+            }
+            return Err(
+                "Claude Code local scope is not supported. Pass a supported top-level configuration, such as --config .mcp.json, for a server declared there.",
+            );
+        }
+        if invalid_local {
+            return Err(INVALID);
+        }
+        if self.servers.is_some() {
+            Err("Server not found in the selected scope.")
+        } else {
+            Err("Invalid JSON or missing mcpServers object.")
+        }
+    }
 }
 
 pub fn parse(client: Client, name: &str, text: &str) -> Result<Launch> {
-    let mut servers = match client {
-        Client::Codex => {
-            toml::from_str::<CodexFile>(text)
-                .map_err(|_| "Invalid TOML or missing mcp_servers table.")?
-                .mcp_servers
-        }
-        Client::Claude => {
-            serde_json::from_str::<ClaudeFile>(text)
-                .map_err(|_| "Invalid JSON or missing mcpServers object.")?
-                .servers
-        }
+    let entry = match client {
+        Client::Codex => toml::from_str::<CodexFile>(text)
+            .map_err(|_| "Invalid TOML or missing mcp_servers table.")?
+            .mcp_servers
+            .remove(name)
+            .ok_or("Server not found in the selected scope.")?,
+        Client::Claude => serde_json::from_str::<ClaudeFile>(text)
+            .map_err(|_| "Invalid JSON or missing mcpServers object.")?
+            .select(name)?,
     };
-    let entry = servers
-        .remove(name)
-        .ok_or("Server not found in the selected scope.")?;
     let fields = entry.as_object().ok_or(INVALID)?;
     if fields.values().any(Value::is_null) {
         return Err(INVALID);

@@ -401,3 +401,248 @@ fn mixed_lookup_advice_limits_path_to_the_bare_command() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn literal_percent_paths_are_checked_but_percent_variables_are_not() {
+    let f = Fixture::new();
+    for (name, is_template) in [("with%percent", false), ("with%STRATA_VAR%end", true)] {
+        let dir = f.0.join(name);
+        fs::create_dir(&dir).unwrap();
+        let exe = dir.join("dummy.exe");
+        fs::write(&exe, b"").unwrap();
+        f.write(
+            "config.toml",
+            format!(
+                "[mcp_servers.{CANARY}]\ncommand={}\ncwd={}",
+                json!(exe),
+                json!(dir)
+            ),
+        );
+        let c = json_output(&mut f.capture("codex", "config.toml"));
+        let (form, lookup, cwd) = if is_template {
+            ("template", "unchecked", "unchecked")
+        } else {
+            ("absolute", "candidate", "present")
+        };
+        assert_eq!(c["declared"]["command_form"], form);
+        assert_eq!(c["collector"]["lookup"], lookup);
+        assert_eq!(c["collector"]["cwd"], cwd);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_non_executable_suffix_reports_an_unverified_file() {
+    let f = Fixture::new();
+    f.write("fixture-v1.exe", b"");
+    f.write(
+        "v1.toml",
+        format!("[mcp_servers.{CANARY}]\ncommand='fixture-v1.exe'"),
+    );
+    let v1 = run(&mut f.capture("codex", "v1.toml"), 0);
+    assert_eq!(serde_json::from_str::<Value>(&v1).unwrap()["version"], 1);
+    f.write("v1-cap", v1);
+    let name = format!("{CANARY}.txt");
+    f.write(&name, b"");
+    for (command, position) in [
+        (PathBuf::from(&name), json!(1)),
+        (f.0.join(&name), Value::Null),
+    ] {
+        f.write(
+            "config.toml",
+            format!("[mcp_servers.{CANARY}]\ncommand={}", json!(command)),
+        );
+        let cap = run(&mut f.capture("codex", "config.toml"), 0);
+        let c: Value = serde_json::from_str(&cap).unwrap();
+        assert_eq!(c["collector"]["lookup"], "windows_unverified_file");
+        assert_eq!(c["collector"]["path_position"], position);
+        f.write("cap", cap);
+        let r = json_output(f.cmd().args(["report", "cap", "--format", "json"]));
+        let findings = r["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["id"], "RUN05");
+        let comparison = run(f.cmd().args(["compare", "v1-cap", "cap"]), 0);
+        assert!(comparison.contains("DIFF03") && comparison.contains("RUN05"));
+        assert!(
+            findings[0]["explanation"]
+                .as_str()
+                .unwrap()
+                .contains("not verified")
+        );
+        for (field, value) in [("version", json!(1)), ("host", json!("linux"))] {
+            let mut invalid = c.clone();
+            if field == "version" {
+                invalid[field] = value;
+            } else {
+                invalid["collector"][field] = value;
+            }
+            f.write("bad-cap", invalid.to_string());
+            run(f.cmd().args(["report", "bad-cap"]), 2);
+        }
+    }
+}
+
+#[test]
+fn claude_local_only_entry_explains_unsupported_scope_without_disclosure() {
+    let f = Fixture::new();
+    let projects = json!({(CANARY): {"mcpServers": {(CANARY): {"command": CANARY}}}});
+    for config in [
+        json!({"projects": projects}),
+        json!({"mcpServers": {}, "projects": projects}),
+    ] {
+        f.write("local.json", config.to_string());
+        let out = f.capture("claude", "local.json").output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains(CANARY));
+        assert!(
+            stderr.contains("Claude Code local scope") && stderr.contains(".mcp.json"),
+            "{stderr}"
+        );
+    }
+    f.write(
+        "mixed.json",
+        json!({"mcpServers": {(CANARY): {"command": "node"}}, "projects": projects}).to_string(),
+    );
+    let c = json_output(&mut f.capture("claude", "mixed.json"));
+    assert_eq!(c["declared"]["launcher"], "node");
+    for config in [
+        format!(r#"{{"mcpServers":null,"projects":{projects}}}"#),
+        format!(r#"{{"projects":{projects},"invalid":}}"#),
+        r#"{"projects":{"other":{"mcpServers":{"other":{"command":"demo"}}}}}"#.into(),
+    ] {
+        f.write("bad.json", config);
+        let out = f.capture("claude", "bad.json").output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            !String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("local scope")
+        );
+    }
+}
+
+#[test]
+fn local_scope_rejects_obviously_invalid_entries() {
+    let f = Fixture::new();
+    for entry in [
+        json!({}),
+        json!(null),
+        json!({"command":42}),
+        json!({"command":null}),
+        json!({"type":"http","url":""}),
+        json!({"type":"stdio","url":"demo"}),
+    ] {
+        f.write(
+            "case.json",
+            json!({"mcpServers":{},"projects":{(CANARY):{"mcpServers":{(CANARY):entry}}}})
+                .to_string(),
+        );
+        let out = f.capture("claude", "case.json").output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(!err.contains(CANARY));
+        assert!(
+            err.contains("Invalid or unsupported server settings"),
+            "{err}"
+        );
+    }
+    let projects = json!({(CANARY):{"mcpServers":{(CANARY):{"type":"future"}}}});
+    f.write("future", json!({"projects":projects}).to_string());
+    let out = f.capture("claude", "future").output().unwrap();
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("local scope")
+    );
+    f.write(
+        "top",
+        json!({"mcpServers":{(CANARY):null},"projects":projects}).to_string(),
+    );
+    let out = f.capture("claude", "top").output().unwrap();
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("Invalid or unsupported server settings")
+    );
+}
+
+#[test]
+fn windows_reclassification_is_not_evidence_of_path_drift() {
+    let f = Fixture::new();
+    f.write(
+        "config.toml",
+        format!("[mcp_servers.{CANARY}]\ncommand='fixture.txt'"),
+    );
+    // Exercise the offline reader on every host using synthetic Windows snapshots.
+    let mut c = json_output(&mut f.capture("codex", "config.toml"));
+    c["collector"]["host"] = json!("windows");
+    c["collector"]["wsl_hint"] = json!(false);
+    c["collector"]["lookup"] = json!("candidate");
+    c["collector"]["path_position"] = json!(1);
+    f.write("old", c.to_string());
+    c["version"] = json!(2);
+    c["collector"]["lookup"] = json!("windows_unverified_file");
+    f.write("new", c.to_string());
+    for (a, b) in [("old", "new"), ("new", "old")] {
+        let r = json_output(f.cmd().args(["compare", a, b, "--format", "json"]));
+        let diff = &r["findings"][0];
+        assert_eq!(diff["id"], "DIFF03");
+        assert!(
+            diff["explanation"]
+                .as_str()
+                .unwrap()
+                .contains("classification")
+        );
+        assert!(diff["explanation"].as_str().unwrap().contains("PATH"));
+        assert!(!diff["remediation"].as_str().unwrap().contains("restart"));
+        assert_eq!(r["findings"][1]["id"], "RUN05");
+    }
+}
+
+#[test]
+fn literal_path_characters_and_placeholders() {
+    let f = Fixture::new();
+    for (part, template) in [
+        ("PROGRA~1", false),
+        ("end$", false),
+        ("with%percent", false),
+        ("%VAR%", true),
+        ("$VAR", true),
+        ("$env:FOO", true),
+        ("${VAR}", true),
+        ("${VAR:-default}", true),
+        ("$$", true),
+        ("~/tool", true),
+        ("~$tool", true),
+    ] {
+        let path = if part.starts_with('~') {
+            PathBuf::from(part)
+        } else {
+            f.0.join(part)
+        };
+        if !template {
+            fs::create_dir(&path).unwrap();
+        }
+        f.write(
+            "config.toml",
+            format!(
+                "[mcp_servers.{CANARY}]\ncommand={}\ncwd={}",
+                json!(path.join("missing.exe")),
+                json!(path)
+            ),
+        );
+        let c = json_output(&mut f.capture("codex", "config.toml"));
+        let (form, lookup, cwd) = if template {
+            ("template", "unchecked", "unchecked")
+        } else {
+            ("absolute", "not_found", "present")
+        };
+        assert_eq!(c["declared"]["command_form"], form, "{part}");
+        assert_eq!(c["collector"]["lookup"], lookup);
+        assert_eq!(c["collector"]["cwd"], cwd);
+    }
+}

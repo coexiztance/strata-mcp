@@ -37,6 +37,7 @@ On Linux the executable after `cargo build --locked` is `./target/debug/mcp-stra
 
 - **Declared** summarizes a single entry, including transport, command form, launcher category, argument count, PATH override and authentication references. Codex user config defaults to `~/.codex/config.toml` under `CODEX_HOME` when set. Claude defaults to `~/.claude.json`. Supply an explicit path when `CLAUDE_CONFIG_DIR` is set.
 - **Collector** describes Strata's OS, Linux WSL environment hint, executable candidate, one-based PATH position, configured working directory check and absent local references. A match indicates file metadata only. The client might run with different privileges, a stale PATH or a different working directory.
+- On Windows, an explicit file with an extension other than `.exe`, `.com`, `.cmd` or `.bat` is reported as found with unverified launchability (RUN05). These captures use v2 JSON, which v0.1.0 cannot read. Updated Strata reads and compares both v1 and v2; other captures remain v1.
 - **Findings** distinguish differences from possible effects. High confidence applies to differences in the supplied data. Warnings describe possible launch problems. A clean summary leaves credentials, protocol negotiation and server health unresolved.
 
 ## Limits and privacy

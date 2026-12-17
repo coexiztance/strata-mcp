@@ -1,6 +1,6 @@
 use crate::{
     config::Result,
-    probe::{Capture, Directory, Form, Lookup},
+    probe::{Capture, Directory, Form, Host, Lookup},
 };
 use clap::ValueEnum;
 use serde::Serialize;
@@ -88,6 +88,12 @@ fn inspect(label: &str, c: &Capture, out: &mut Vec<Finding>) {
             "Batch files may need client-specific launch handling.",
             "Verify the trusted launcher and client documentation before changing command arguments.",
         ),
+        Lookup::WindowsUnverifiedFile => warn(
+            "RUN05",
+            "collector found a Windows file with an unrecognized launcher extension".into(),
+            "Launchability was not verified for this extension.",
+            "Check the intended executable or interpreter in the client documentation. Do not infer launch support from the file's presence.",
+        ),
         Lookup::Unchecked => warn(
             "RUN03",
             "collector lookup inconclusive".into(),
@@ -164,14 +170,28 @@ fn compare(a: &Capture, b: &Capture, out: &mut Vec<Finding>) {
         );
     }
     if p.lookup != q.lookup && x.command_form != Form::None && y.command_form != Form::None {
+        // Capture::load only accepts WindowsUnverifiedFile on Windows v2.
+        let legacy_candidate = |c: &Capture| {
+            c.version == 1
+                && c.collector.host == Host::Windows
+                && c.collector.lookup == Lookup::Candidate
+        };
+        let reclassified = (legacy_candidate(a) && q.lookup == Lookup::WindowsUnverifiedFile)
+            || (legacy_candidate(b) && p.lookup == Lookup::WindowsUnverifiedFile);
         delta(
             "DIFF03",
             format!(
                 "collector executable lookup {:?} -> {:?}",
                 p.lookup, q.lookup
             ),
-            "Executable discovery differs between captures.",
-            if x.command_form == Form::Absolute && y.command_form == Form::Absolute {
+            if reclassified {
+                "Windows file classification changed between capture versions. This difference alone does not establish a PATH change."
+            } else {
+                "Executable discovery differs between captures."
+            },
+            if reclassified {
+                "Repeat both captures with the same Strata version and check the intended launcher privately."
+            } else if x.command_form == Form::Absolute && y.command_form == Form::Absolute {
                 "Privately compare the configured executable paths. Check file availability and access rights at both locations."
             } else if x.command_form == Form::Absolute || y.command_form == Form::Absolute {
                 "Privately check the configured absolute path and file access. Check PATH only for a bare command."

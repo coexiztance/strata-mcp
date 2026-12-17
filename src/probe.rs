@@ -21,10 +21,20 @@ pub enum Lookup {
     NotApplicable,
     Candidate,
     BatchShim,
+    WindowsUnverifiedFile,
     NoExecuteBits,
     NotFound,
     Inaccessible,
     Unchecked,
+}
+
+impl Lookup {
+    fn is_file_match(self) -> bool {
+        matches!(
+            self,
+            Self::Candidate | Self::BatchShim | Self::WindowsUnverifiedFile
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,21 +121,24 @@ pub struct Observed {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Capture {
-    version: u8,
+    pub(crate) version: u8,
     pub declared: Declared,
     pub collector: Observed,
 }
 
 impl Capture {
     pub fn load(s: &str) -> Result<Self> {
-        const BAD: &str = "Invalid or incompatible capture. Expected Strata v1 JSON.";
+        const BAD: &str = "Invalid or incompatible capture. Expected Strata v1 or v2 JSON.";
         let c: Self = serde_json::from_str(s).map_err(|_| BAD)?;
         let d = &c.declared;
         let stdio = d.transport == Transport::Stdio;
         let o = &c.collector;
-        let path_hit = d.command_form == Form::Bare
-            && matches!(o.lookup, Lookup::Candidate | Lookup::BatchShim);
-        if c.version != 1
+        let path_hit = d.command_form == Form::Bare && o.lookup.is_file_match();
+        if !matches!(c.version, 1 | 2)
+            || (o.lookup == Lookup::WindowsUnverifiedFile
+                && (c.version != 2
+                    || o.host != Host::Windows
+                    || !matches!(d.command_form, Form::Bare | Form::Absolute)))
             || d.local_refs > 256
             || c.collector.missing_refs > d.local_refs
             || stdio != (d.command_form != Form::None)
@@ -154,7 +167,21 @@ impl Capture {
 }
 
 fn form(cmd: &str) -> Form {
-    if cmd.contains(['$', '%', '~']) {
+    // A lone percent sign can appear in a literal filename. Only treat
+    // paired, nonempty names within one path component as percent templates.
+    let percent_template = cmd.rsplit_once('%').is_some_and(|(head, _)| {
+        head.split('%').skip(1).any(|name| {
+            !name.is_empty()
+                && !name.contains(['/', '\\', ':', '='])
+                && !name.chars().any(char::is_control)
+        })
+    });
+    // Permit a single trailing dollar in a literal component (e.g. data$).
+    // Keep standalone dollars, shell expressions and leading tildes unchecked.
+    let dollar_template = cmd
+        .split(['/', '\\'])
+        .any(|part| part == "$" || part.strip_suffix('$').unwrap_or(part).contains('$'));
+    if cmd.starts_with('~') || dollar_template || percent_template {
         return Form::Template;
     }
     if (cfg!(windows) && cmd.starts_with('/'))
@@ -261,11 +288,15 @@ fn candidate(path: &Path) -> Lookup {
     #[cfg(windows)]
     {
         let _ = m;
-        if path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("cmd") || s.eq_ignore_ascii_case("bat"))
+        let extension = path.extension();
+        if extension.is_some_and(|s| s.eq_ignore_ascii_case("cmd") || s.eq_ignore_ascii_case("bat"))
         {
             return Lookup::BatchShim;
+        }
+        if !extension
+            .is_some_and(|s| s.eq_ignore_ascii_case("exe") || s.eq_ignore_ascii_case("com"))
+        {
+            return Lookup::WindowsUnverifiedFile;
         }
     }
     Lookup::Candidate
@@ -306,7 +337,7 @@ pub fn lookup(cmd: &str) -> (Lookup, Option<usize>) {
         }
         match search(&dir.join(cmd)) {
             Lookup::NotFound => {}
-            result @ (Lookup::Candidate | Lookup::BatchShim) => return (result, Some(i + 1)),
+            result if result.is_file_match() => return (result, Some(i + 1)),
             result => fallback = result,
         }
     }
@@ -325,7 +356,12 @@ pub fn capture(l: Launch) -> Capture {
         _ => Host::Other,
     };
     Capture {
-        version: 1,
+        // Keep the original format for captures that do not use the new status.
+        version: if lookup == Lookup::WindowsUnverifiedFile {
+            2
+        } else {
+            1
+        },
         declared: Declared {
             client: l.client,
             transport: l.transport,
