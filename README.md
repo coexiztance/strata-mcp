@@ -19,6 +19,17 @@ cargo build --locked
 
 Both entries declare the same Node launcher. The [Codex fixture](fixtures/codex.toml) supplies a dummy literal. The [Claude fixture](fixtures/claude.json) refers to `STRATA_DEMO_KEY`. Expect **DIFF05** for the different reference counts and **ENV01** if that variable is absent. Node availability depends on the shell. You need neither Node nor a server to try the example.
 
+### Windows troubleshooting: the terminal finds the command but Codex cannot connect over stdio
+
+In [Codex issue #55888](https://github.com/openai/codex/issues/55888), a user reported that a background process kept an older PATH. A candidate in your terminal only tells you what Strata found there. The background client may have a different PATH.
+
+1. Check which configuration Codex selected (user or project). Privately verify that the entry points to the trusted launcher you intended.
+2. If you can run Strata in both environments, repeat the Codex `capture` step above for the same entry in each. Save separate files and use `compare` as shown above. Two captures from the same terminal cannot reveal a client-only PATH difference.
+
+Even matching captures leave the connection unexplained. Strata cannot observe the actual child process or MCP protocol errors.
+
+[Compare Windows and Ubuntu on WSL2 with one synthetic entry](docs/windows-wsl2.md).
+
 ## Use your own configurations
 
 Run `capture` separately in each environment. Use the same logical server on both sides. A Windows capture describes the Windows process even if the selected file belongs to a WSL project. For WSL, run a Linux build inside the distribution. Keep original files private and use only trusted local storage.
